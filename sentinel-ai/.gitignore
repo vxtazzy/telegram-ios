@@ -1,0 +1,1 @@
+.env\n__pycache__/\n*.pyc\ndata/*.sqlite3\n
