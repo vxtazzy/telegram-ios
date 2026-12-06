@@ -1,0 +1,198 @@
+# =============================================================================
+# SentinelGram — SIGNED device .ipa (personal/free Apple account)
+# -----------------------------------------------------------------------------
+# Produces a REAL signed .ipa you can install on your own iPhone.
+#
+# Setup (one-time, repo Settings -> Secrets and variables -> Actions):
+#   SIGN_P12          base64 of your "Apple Development" .p12 (cert + private key)
+#   SIGN_P12_PASSWORD password of that .p12 (can be an empty string)
+#   SIGN_PROFILE      base64 of your iOS **Development** .mobileprovision
+#
+#   That's it — the Team ID and Bundle ID are read automatically from the
+#   profile's application-identifier entitlement, so you don't retype them.
+#
+# HARD REQUIREMENTS on the profile (or the build fails fast):
+#   1. App ID must have PUSH NOTIFICATIONS enabled -> the profile must contain
+#      an "aps-environment" entitlement. Register the App ID with Push on.
+#   2. Your iPhone's UDID must be in the profile's device list.
+#   3. Personal profiles live 7 days. When one expires, regenerate (10 min)
+#      and update the SIGN_PROFILE secret; the next build signs fine again.
+#
+# Triggers: manual "Run workflow" button, or push to sentinelgram/ipa.
+# Honest limit: cold build of this codebase is ~1-2h on a macOS runner.
+# =============================================================================
+name: SentinelGram IPA (signed)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ sentinelgram/ipa ]
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: '0'
+
+      - name: Set active Xcode path
+        run: |
+          XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
+          echo "required Xcode: $XCODE_VERSION"
+          if [ -d "/Applications/Xcode_$XCODE_VERSION.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          else
+            echo "runner has a different Xcode 27.x — using what is active, build will pass --overrideXcodeVersion"
+          fi
+          xcodebuild -version
+          sudo xcodebuild -license accept || true
+
+      - name: Create canonical source directory
+        run: |
+          set -x
+          sudo mkdir -p /Users/Shared
+          sudo rm -rf /Users/Shared/telegram-ios
+          sudo cp -R "$GITHUB_WORKSPACE" /Users/Shared/telegram-ios
+          sudo chown -R "$(whoami)" /Users/Shared/telegram-ios
+
+      - name: Import signing material + derive config
+        working-directory: /Users/Shared/telegram-ios
+        run: |
+          set -euo pipefail
+          export SOURCE_DIR=/Users/Shared/telegram-ios
+          cd "$SOURCE_DIR"
+
+          # 1) decode the secrets
+          echo "$SIGN_PROFILE" | base64 --decode > SentinelGram-dev.mobileprovision
+          echo "$SIGN_P12"     | base64 --decode > signing.p12
+          ls -l signing.p12 SentinelGram-dev.mobileprovision
+
+          # 2) read team id + bundle id straight from the profile (no retyping)
+          APP_IDENT=$(security cms -D -i SentinelGram-dev.mobileprovision | plutil -extract Entitlements.application-identifier raw -o - -)
+          TEAM_ID="${APP_IDENT%%.*}"
+          APP_BUNDLE_ID="${APP_IDENT#*.}"
+          echo "Derived TEAM_ID=$TEAM_ID  APP_BUNDLE_ID=$APP_BUNDLE_ID"
+
+          # 3) hard gate #1: profile must carry an aps-environment entitlement
+          #    (App ID must have Push enabled), otherwise Make.py aborts pre-compile.
+          security cms -D -i SentinelGram-dev.mobileprovision > profile.plist
+          if ! plutil -extract Entitlements -json -o - profile.plist 2>/dev/null | grep -q aps-environment; then
+            echo "ERROR: profile has no aps-environment entitlement. Enable PUSH on your App ID and regenerate the profile." >&2
+            exit 1
+          fi
+          echo "aps-environment OK"
+
+          # 4) import the development cert into a CI keychain (real password)
+          KEYCHAIN=ci.keychain
+          security create-keychain -p secret "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          security set-keychain-settings
+          security unlock-keychain -p secret "$KEYCHAIN"
+          security import signing.p12 -P "$SIGN_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k secret "$KEYCHAIN"
+          echo "cert imported"
+
+          # 5) install the profile where the system finds it
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          UUID=$(security cms -D -i SentinelGram-dev.mobileprovision | plutil -extract UUID raw -o - -)
+          cp SentinelGram-dev.mobileprovision "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "profile $UUID installed"
+
+          # 6) lay out the directory codesigning source the official pipeline expects
+          rm -rf build-system/ci-codesigning
+          mkdir -p build-system/ci-codesigning/certs build-system/ci-codesigning/profiles
+          cp signing.p12 build-system/ci-codesigning/certs/AppleDevelopment.p12
+          cp SentinelGram-dev.mobileprovision build-system/ci-codesigning/profiles/Telegram.mobileprovision
+
+          # 7) generate a personal development build config matched to the profile.
+          #    is_appstore_build=false / is_internal_build=true => development build,
+          #    the directory codesigning path uses your Development cert directly.
+          #    (python3 json so the output is guaranteed valid JSON)
+          APP_BUNDLE_ID="$APP_BUNDLE_ID" TEAM_ID="$TEAM_ID" python3 - <<'PYEOF'
+          import json, os
+          cfg = {
+            "bundle_id": os.environ["APP_BUNDLE_ID"],
+            "api_id": "8",
+            "api_hash": "7245de8e747a0d6fbe11f7cc14fcc0bb",
+            "team_id": os.environ["TEAM_ID"],
+            "is_internal_build": "true",
+            "is_appstore_build": "false",
+            "appstore_id": "",
+            "app_specific_url_scheme": "tg",
+            "premium_iap_product_id": "org.telegram.telegramPremium.monthly",
+            # Off for a personal/free team: fewer capabilities to register.
+            # The app still builds and runs fine; Siri voice + iCloud sync are
+            # simply not wired up. Flip back to True later if you enable them
+            # on your App ID.
+            "enable_siri": False,
+            "enable_icloud": False,
+          }
+          with open("build-system/personal-dev-configuration.json", "w") as f:
+              json.dump(cfg, f, indent=2)
+          print(open("build-system/personal-dev-configuration.json").read())
+          PYEOF
+        env:
+          SIGN_P12: ${{ secrets.SIGN_P12 }}
+          SIGN_P12_PASSWORD: ${{ secrets.SIGN_P12_PASSWORD }}
+          SIGN_PROFILE: ${{ secrets.SIGN_PROFILE }}
+
+      - name: Build the signed ipa
+        working-directory: /Users/Shared/telegram-ios
+        run: |
+          set -x
+          SOURCE_DIR=/Users/Shared/telegram-ios
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+          cd "$SOURCE_DIR"
+
+          BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+          export APP_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["app"]);')
+          export COMMIT_COUNT=$(git rev-list --count HEAD)
+          export COMMIT_COUNT="$(($COMMIT_COUNT+$BUILD_NUMBER_OFFSET))"
+          export BUILD_NUMBER="$COMMIT_COUNT"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+          # NOTE: NO --disableProvisioningProfiles here. We WANT the real profile
+          # embedded (device build). The flag is simulator-only and is exactly what
+          # broke the previous unsigned runs.
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="build-system/personal-dev-configuration.json" \
+            --codesigningInformationPath=build-system/ci-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --overrideXcodeVersion
+          echo "build finished"
+
+      - name: Collect the ipa
+        working-directory: /Users/Shared/telegram-ios
+        run: |
+          set -x
+          OUTPUT_PATH="build/artifacts"
+          rm -rf "$OUTPUT_PATH"; mkdir -p "$OUTPUT_PATH"
+          found_ipa=0
+          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
+            if [ -f "$f" ]; then cp "$f" "$OUTPUT_PATH/SentinelGram.ipa"; found_ipa=1; fi
+          done
+          [ "$found_ipa" -eq 1 ] || { echo "ERROR: no ipa produced"; ls -R bazel-out | head -40; exit 1; }
+          mkdir -p build/DSYMs
+          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/*.dSYM; do
+            if [ -d "$f" ]; then cp -R "$f" build/DSYMs/; fi
+          done
+          if [ "$(find build/DSYMs -mindepth 1 -maxdepth 1 | wc -l)" -gt 0 ]; then
+            zip -qr "$OUTPUT_PATH/SentinelGram.DSYMs.zip" build/DSYMs
+          fi
+          ls -lh "$OUTPUT_PATH"
+
+      - name: Upload signed ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: SentinelGram-signed-${{ github.sha }}
+          path: /Users/Shared/telegram-ios/build/artifacts/
+          if-no-files-found: error
+          retention-days: 30
