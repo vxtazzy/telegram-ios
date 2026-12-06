@@ -77,15 +77,16 @@ jobs:
           python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
 
           # Fake-signed DEVICE build. Do NOT add --disableProvisioningProfiles
-          # (simulator-only, breaks device builds).
+          # (simulator-only, breaks device builds). Note: --overrideXcodeVersion
+          # is a TOP-LEVEL flag (must precede the "build" subcommand) and is not
+          # needed on the pinned xcode-27 runner, so it is omitted here.
           python3 -u build-system/Make/Make.py \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
             build \
             --configurationPath="build-system/appstore-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER" \
-            --overrideXcodeVersion
+            --buildNumber="$BUILD_NUMBER"
           echo "build finished"
 
           OUTPUT_PATH="build/artifacts"
