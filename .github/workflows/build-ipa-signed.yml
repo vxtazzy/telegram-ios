@@ -124,8 +124,12 @@ jobs:
             "appstore_id": "",
             "app_specific_url_scheme": "tg",
             "premium_iap_product_id": "org.telegram.telegramPremium.monthly",
-            "enable_siri": True,
-            "enable_icloud": True,
+            # Off for a personal/free team: fewer capabilities to register.
+            # The app still builds and runs fine; Siri voice + iCloud sync are
+            # simply not wired up. Flip back to True later if you enable them
+            # on your App ID.
+            "enable_siri": False,
+            "enable_icloud": False,
           }
           with open("build-system/personal-dev-configuration.json", "w") as f:
               json.dump(cfg, f, indent=2)
@@ -155,14 +159,16 @@ jobs:
           # NOTE: NO --disableProvisioningProfiles here. We WANT the real profile
           # embedded (device build). The flag is simulator-only and is exactly what
           # broke the previous unsigned runs.
+          # --overrideXcodeVersion is a TOP-LEVEL flag: it must come BEFORE the
+          # "build" subcommand, otherwise argparse rejects it.
           python3 -u build-system/Make/Make.py \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
+            --overrideXcodeVersion \
             build \
             --configurationPath="build-system/personal-dev-configuration.json" \
             --codesigningInformationPath=build-system/ci-codesigning \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER" \
-            --overrideXcodeVersion
+            --buildNumber="$BUILD_NUMBER"
           echo "build finished"
 
       - name: Collect the ipa
