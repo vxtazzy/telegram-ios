@@ -1,0 +1,109 @@
+# =============================================================================
+# SentinelGram — Sideload input build (FREE path, no Apple Developer Program)
+# -----------------------------------------------------------------------------
+# Produces a device (arm64) .ipa that is only FAKE-signed with Telegram's own
+# placeholder cert. It is NOT installable as-is, but it is exactly the input
+# that Sideloadly (free Apple ID, Windows) re-signs for your own iPhone.
+#
+# Why this shape (not --disableProvisioningProfiles):
+#   * --disableProvisioningProfiles is SIMULATOR-ONLY. With a device config
+#     (release_arm64 -> --ios_multi_cpus=arm64) it nulls the profile and
+#     rules_apple aborts: "Building for device, but no provisioning_profile
+#     attribute was set". So it can never yield an installable device ipa.
+#   * This mirrors Telegram's official unsigned build: it keeps the fake
+#     provisioning profile so the arm64 device binary actually builds, and
+#     Sideloadly strips + re-signs everything for your free account (7 days).
+#
+# No repo secrets are required — build-system/fake-codesigning is in the repo.
+# Trigger: manual "Run workflow", or push to sentinelgram/ipa.
+# Honest limit: cold build of this codebase is ~1-2h on a macOS runner.
+# =============================================================================
+name: SentinelGram IPA (sideload input)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ sentinelgram/ipa ]
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: '0'
+
+      - name: Set active Xcode path
+        run: |
+          XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
+          echo "required Xcode: $XCODE_VERSION"
+          if [ -d "/Applications/Xcode_$XCODE_VERSION.app" ]; then
+            sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          else
+            echo "runner does not have Xcode_$XCODE_VERSION — using active Xcode; build passes --overrideXcodeVersion"
+          fi
+          xcodebuild -version
+          sudo xcodebuild -license accept || true
+
+      - name: Create canonical source directory
+        run: |
+          set -x
+          sudo mkdir -p /Users/Shared
+          sudo rm -rf /Users/Shared/telegram-ios
+          sudo cp -R "$GITHUB_WORKSPACE" /Users/Shared/telegram-ios
+          sudo chown -R "$(whoami)" /Users/Shared/telegram-ios
+
+      - name: Build fake-signed device ipa
+        working-directory: /Users/Shared/telegram-ios
+        run: |
+          set -x
+          SOURCE_DIR=/Users/Shared/telegram-ios
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+          cd "$SOURCE_DIR"
+
+          BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+          export APP_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["app"]);')
+          export COMMIT_COUNT=$(git rev-list --count HEAD)
+          export COMMIT_COUNT="$(($COMMIT_COUNT+$BUILD_NUMBER_OFFSET))"
+          export BUILD_NUMBER="$COMMIT_COUNT"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+          # Import Telegram's placeholder (fake) codesigning cert so the device
+          # build can codesign. NO real Apple material is involved.
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+
+          # Fake-signed DEVICE build. Do NOT add --disableProvisioningProfiles
+          # (simulator-only, breaks device builds).
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="build-system/appstore-configuration.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --overrideXcodeVersion
+          echo "build finished"
+
+          OUTPUT_PATH="build/artifacts"
+          rm -rf "$OUTPUT_PATH"; mkdir -p "$OUTPUT_PATH"
+          found_ipa=0
+          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
+            if [ -f "$f" ]; then
+              cp "$f" "$OUTPUT_PATH/SentinelGram-sideload.ipa"
+              found_ipa=1
+            fi
+          done
+          [ "$found_ipa" -eq 1 ] || { echo "ERROR: no ipa produced"; ls -R bazel-out | head -40; exit 1; }
+          ls -lh "$OUTPUT_PATH"
+
+      - name: Upload sideload ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: SentinelGram-sideload-${{ github.sha }}
+          path: /Users/Shared/telegram-ios/build/artifacts/
+          if-no-files-found: error
+          retention-days: 30
